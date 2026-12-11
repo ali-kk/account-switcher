@@ -197,13 +197,17 @@ final class AppModel: ObservableObject {
             await pull()
             let p = Process()
             p.executableURL = URL(fileURLWithPath: "/bin/zsh")
-            p.arguments = ["-lc", "exec claude auth login"]
+            // A Finder-launched app gets no ~/.zshrc, where ~/.local/bin (Claude Code's install dir) is
+            // usually put on PATH: add the usual install dirs so `claude` is found.
+            p.arguments = ["-lc", "export PATH=\"$HOME/.local/bin:$HOME/.claude/local:/opt/homebrew/bin:/usr/local/bin:$PATH\"; exec claude auth login"]
             let input = Pipe() // kept open and never written, so the paste-code prompt just waits
             p.standardInput = input
-            p.standardOutput = FileHandle.nullDevice
-            p.standardError = FileHandle.nullDevice
+            let output = Pipe()
+            p.standardOutput = output
+            p.standardError = output
             p.terminationHandler = { [weak self] proc in
-                Task { @MainActor in await self?.loginFinished(status: proc.terminationStatus) }
+                let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+                Task { @MainActor in await self?.loginFinished(status: proc.terminationStatus, output: text) }
             }
             do {
                 try p.run()
@@ -220,12 +224,16 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func loginFinished(status: Int32) async {
+    private func loginFinished(status: Int32, output: String) async {
         loginProcess = nil
         loginInput = nil
         _ = try? await manager.syncActive()
         await refresh()
-        message = status == 0 ? "Signed in." : "Sign-in did not finish. Try Add Account again."
+        // Last line the CLI printed says why it failed (no tokens are printed by `claude auth login`).
+        let reason = output.split(whereSeparator: \.isNewline).map { $0.trimmingCharacters(in: .whitespaces) }
+            .last { !$0.isEmpty && !$0.hasPrefix("http") && !$0.hasPrefix("Paste code") } ?? ""
+        if status != 0 { Diag.log("claude auth login exited \(status): \(reason)") }
+        message = status == 0 ? "Signed in." : "Sign-in did not finish\(reason.isEmpty ? "" : ": \(reason)"). Try Add Account again."
     }
 
     func setOpensAtLogin(_ on: Bool) {
