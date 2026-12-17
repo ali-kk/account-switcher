@@ -5,31 +5,38 @@ A menu bar app for this Mac that keeps several Claude Code logins and switches b
 - Lists every Claude account you have signed in to, with plan (Pro, Max 5x, Max 20x, …), subscription
   status, organisation, extra usage, and the 5-hour and weekly usage with reset times. The menu bar
   shows the active account's 5-hour usage.
-- **Switch** points Claude Code at another account. New sessions use it at once; running sessions pick it
-  up within about 30 seconds (they re-read the login from the keychain).
+- **Switch** points Claude Code at another account. New sessions use it at once. A running session keeps
+  the login it started with (Claude Code 2.1.35x), so sessions the limit stopped are restarted on the new
+  account (see **Continue stopped sessions**).
 - **Add Account…** runs `claude auth login` in the background (no Terminal window): the browser opens, and the sign-in is caught on a local port. The account you were on stays saved, and the new
   one appears in the list within 30 seconds.
 - **Main account** (star): Claude Code uses it whenever it has usage left. When the active account hits
   a limit the app switches to the least-used account with room, and goes back to the main account as
   soon as its limit resets. (Settings → Switch automatically; 3-minute cooldown between switches.)
-- **Keep sessions going** sets `autoContinueAtUsageLimit` and
-  `CLAUDE_CODE_RETRY_WATCHDOG_USAGE_LIMIT_RECHECK_MS=60000` in `~/.claude/settings.json`. A session that
-  hits a limit then waits instead of stopping and probes every minute; sessions re-read the login from
-  the keychain every 30 s, so after a switch the next probe goes out on the new account and the turn
-  carries on by itself. (Taken from Claude Code 2.1.317's code; Claude Code may change it.)
-- **Resume at reset** (Settings, on by default; works with a single account): the app notes when the active
-  account hits a limit and, within seconds of the reset, reopens the sessions the limit stopped, in Terminal
-  with `claude --resume <id> "continue"` (all of them, a Terminal window each, with a notification). A session counts as stopped by the
-  limit when its transcript (`~/.claude/projects/*/<id>.jsonl`) ends in the "You've hit your …" error, so
-  sessions you closed yourself or that are still running are left alone. Running sessions carry on by
-  themselves via "Keep sessions going" (turned on with this setting).
+- **Keep sessions going** sets `autoContinueAtUsageLimit` in `~/.claude/settings.json`: a session that hits
+  a limit waits and continues by itself at the reset, on its own login. Claude Code cancels that wait when
+  the login changes, the session exits or it moves to the background.
+- **Continue stopped sessions** (Settings, on by default; works with a single account): once the active
+  account has room again, after a switch or at the reset, the app continues every session the limit stopped
+  with `claude --resume <id> continue`, in the permission mode it had:
+  - a session running in a terminal is stopped and started again **in the same terminal tab** (VS Code too),
+    through a small zsh `claude` function the app adds to `~/.zshrc`
+    (`~/Library/Application Support/ClaudeAccountBar/claude-restart.zsh`). Shells opened before that have
+    no function: their session is stopped and reopened in a Terminal window instead;
+  - a background session (`claude agents`) is stopped and continued with `claude --bg --resume`;
+  - a session you had closed is reopened in Terminal.
+
+  At a reset with no switch, a running session that Claude Code is already waiting to continue is left to it.
+  A session counts as stopped when its transcript (`~/.claude/projects/*/<id>.jsonl`) ends, apart from
+  bookkeeping, in a `rate_limit` API error / "You've hit your …" or a "Usage limit reached …" notice.
+  Sessions started in an editor extension are left alone.
 - Notifications when the app switches, or when nothing has room left.
 - Opens at login (Login Items, via `SMAppService`); turn it off in the menu.
 
 ## Troubleshooting
 
-`~/Library/Logs/ClaudeAccountBar.log` records (no tokens) every switch, every "limited but no switch"
-(cooldown / no account with room), a session reporting a limit while the usage numbers disagree, an expired
+`~/Library/Logs/ClaudeAccountBar.log` records (no tokens) every switch, every batch of sessions continued, every "limited but no switch"
+(cooldown / no account with room), a session on the active login reporting a limit while the usage numbers disagree, an expired
 active login that could not be queried, a keychain call that timed out, and a switch that a running session
 undid. Read it first when the app does not switch.
 

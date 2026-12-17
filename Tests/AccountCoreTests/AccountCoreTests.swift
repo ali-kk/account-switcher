@@ -429,7 +429,7 @@ private func entry(_ type: String, error: Bool = false, text: String = "hi", cwd
 @Test func reopenScriptQuotesTheDirectoryAndRejectsBadIds() throws {
     let s = try #require(SessionResume.script(for: SessionRef(sessionId: "59bc3091-c97d-47a3-b9a7-b46cacf844e8", cwd: "/tmp/it's here")))
     #expect(s.contains("cd '/tmp/it'\\''s here'"))
-    #expect(s.contains("claude --resume 59bc3091-c97d-47a3-b9a7-b46cacf844e8 \"continue\""))
+    #expect(s.contains("claude --resume 59bc3091-c97d-47a3-b9a7-b46cacf844e8 continue"))
     #expect(SessionResume.script(for: SessionRef(sessionId: "x; rm -rf ~", cwd: "/")) == nil)
 }
 
@@ -459,4 +459,82 @@ private func entry(_ type: String, error: Bool = false, text: String = "hi", cwd
     #expect(policy.target(active: a, accounts: [a, b], mainID: nil, lastSwitch: fixedNow, now: fixedNow, assumeLimited: true) == nil)
     let full = record("B", five: 100)
     #expect(policy.target(active: a, accounts: [a, full], mainID: nil, lastSwitch: nil, now: fixedNow, assumeLimited: true) == nil)
+}
+
+// MARK: Continuing sessions (Claude Code 2.1.35x transcripts)
+
+private let sid = "59bc3091-c97d-47a3-b9a7-b46cacf844e8"
+private let bypass = #"{"type":"permission-mode","permissionMode":"bypassPermissions"}"#
+private func notice(_ text: String, at: String = "2026-12-17T08:50:42.930Z") -> String {
+    #"{"type":"system","subtype":"informational","content":"\#(text)","timestamp":"\#(at)","cwd":"/w"}"#
+}
+
+@Test func detectsTheNewLimitNoticeAndKeepsThePermissionMode() throws {
+    let tail = [entry("user"), entry("assistant", text: "Your usage limit was reached, so I've stopped."),
+                notice("Usage limit reached · set to continue automatically at 3pm"), bypass].joined(separator: "\n")
+    let ref = try #require(SessionResume.limitStopped(tail: Data(tail.utf8), id: sid))
+    #expect(ref.cwd == "/w" && ref.waits && ref.args == ["--dangerously-skip-permissions"])
+    #expect(ref.at == parseISODate("2026-12-17T08:50:42.930Z"))
+    #expect(SessionResume.resumeArgs(for: ref) == ["--resume", sid, "--dangerously-skip-permissions", "continue"])
+
+    // Claude Code gave up waiting (exited, moved to the background, login changed): still stopped, no longer waits.
+    let cancelled = tail + "\n" + notice("Automatic continue cancelled · Claude Code exited during the wait", at: "2026-12-17T09:27:39Z")
+    let c = try #require(SessionResume.limitStopped(tail: Data(cancelled.utf8), id: sid))
+    #expect(!c.waits && c.at == parseISODate("2026-12-17T08:50:42.930Z"))
+
+    // An API error flagged rate_limit, whatever its text.
+    let flagged = #"{"type":"assistant","isApiErrorMessage":true,"error":"rate_limit","cwd":"/w","message":{"content":[]}}"#
+    #expect(SessionResume.limitStopped(tail: Data(flagged.utf8), id: sid)?.sessionId == sid)
+    // The conversation went on after the notice: not stopped.
+    #expect(SessionResume.limitStopped(tail: Data((tail + "\n" + entry("assistant")).utf8), id: sid) == nil)
+}
+
+@Test func backgroundSessionsAreStoppedThenContinuedInTheBackground() throws {
+    let ref = SessionRef(sessionId: sid, cwd: "/tmp/it's here", args: ["--permission-mode", "acceptEdits"])
+    #expect(SessionResume.backgroundCommand(for: ref) ==
+            "cd '/tmp/it'\\''s here' && claude stop 59bc3091 >/dev/null 2>&1; claude --bg --resume \(sid) --permission-mode acceptEdits continue")
+    #expect(SessionResume.backgroundCommand(for: SessionRef(sessionId: "x; rm -rf ~", cwd: "/")) == nil)
+}
+
+@Test func shellHookIsAddedToZshrcOnceAndKeepsWhatIsThere() throws {
+    let env = try Env()
+    let rc = env.dir.appendingPathComponent(".zshrc"), script = env.dir.appendingPathComponent("s/claude-restart.zsh")
+    try "export A=1".write(to: rc, atomically: true, encoding: .utf8)
+    try ShellHook.install(script: script, zshrc: rc)
+    try ShellHook.install(script: script, zshrc: rc)
+    let text = try String(contentsOf: rc, encoding: .utf8)
+    #expect(text.hasPrefix("export A=1\n"))
+    #expect(text.components(separatedBy: "claude-restart.zsh").count == 3)   // one line, the path twice
+    #expect(try String(contentsOf: script, encoding: .utf8) == ShellHook.script)
+}
+
+/// Runs the real zsh function with a stand-in `claude`: the first run asks for a restart the way the app
+/// does (arguments in restart/<shell pid>, then exit), and the function must run claude again with them.
+@Test func shellFunctionRestartsClaudeInTheSameShell() throws {
+    let env = try Env()
+    let bin = env.dir.appendingPathComponent("bin"), log = env.dir.appendingPathComponent("log")
+    try FileManager.default.createDirectory(at: bin, withIntermediateDirectories: true)
+    let stub = bin.appendingPathComponent("claude")
+    try #"""
+    #!/bin/sh
+    echo "$*" >> "$HOME/log"
+    d="$HOME/Library/Application Support/ClaudeAccountBar/restart"
+    [ -f "$d/$PPID.on" ] || echo "no-marker" >> "$HOME/log"
+    if [ ! -f "$HOME/once" ]; then : > "$HOME/once"; printf -- '--resume\nabc\ncontinue' > "$d/$PPID"; exit 143; fi
+    """#.write(to: stub, atomically: true, encoding: .utf8)
+    try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: stub.path)
+    let script = env.dir.appendingPathComponent("claude-restart.zsh")
+    try ShellHook.script.write(to: script, atomically: true, encoding: .utf8)
+
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+    p.arguments = ["-f", "-c", "source \(SessionResume.quote(script.path)); claude --dangerously-skip-permissions; echo rc=$? >> $HOME/log"]
+    p.environment = ["HOME": env.dir.path, "PATH": "\(bin.path):/usr/bin:/bin"]
+    try p.run(); p.waitUntilExit()
+
+    let lines = try String(contentsOf: log, encoding: .utf8).split(separator: "\n")
+    #expect(lines == ["--dangerously-skip-permissions", "--resume abc continue", "rc=0"])
+    let restart = env.dir.appendingPathComponent("Library/Application Support/ClaudeAccountBar/restart")
+    #expect(try FileManager.default.contentsOfDirectory(atPath: restart.path).isEmpty)   // marker and request gone
+    #expect(!ShellHook.handOver(args: ["--resume", "abc"], shellPID: 999_999, dir: restart))  // no function there: refused
 }

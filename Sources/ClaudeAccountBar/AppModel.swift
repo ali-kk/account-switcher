@@ -35,8 +35,11 @@ final class AppModel: ObservableObject {
     private var notifiedLimit: Set<String> = []
     private let policy = AutoSwitchPolicy()
     private var lastAutoSwitch: Date?
-    /// Any switch, manual or automatic: limit errors older than this belong to the previous account.
-    private var lastSwitchAt = Date()
+    /// Any switch, manual or automatic. A session started before it still runs on the previous login
+    /// (Claude Code keeps the login a session started with). Kept across launches.
+    private var lastSwitchAt = UserDefaults.standard.object(forKey: "lastSwitchAt") as? Date ?? .distantPast {
+        didSet { UserDefaults.standard.set(lastSwitchAt, forKey: "lastSwitchAt") }
+    }
     private var loginProcess: Process?
     private var loginInput: Pipe?
 
@@ -57,6 +60,9 @@ final class AppModel: ObservableObject {
     func start() {
         enableLoginItemOnFirstRun()
         if resumeAtReset, !keepsSessionsGoing { setKeepsSessionsGoing(true) }
+        if resumeAtReset {
+            do { try ShellHook.install() } catch { Diag.log("could not install the claude shell function: \(error)") }
+        }
         guard loop == nil else { return }
         loop = Task { [weak self] in
             var lastUsage = Date.distantPast
@@ -123,8 +129,8 @@ final class AppModel: ObservableObject {
             await manager.refresh(id: id)
             await pull()
             let name = active?.title ?? "the account"
-            message = keepsSessionsGoing
-                ? "Switched to \(name). Running sessions pick it up within about 30 seconds."
+            message = resumeAtReset
+                ? "Switched to \(name). Sessions stopped at the limit continue on it."
                 : "Switched to \(name). New Claude Code sessions use it; restart open ones."
         } catch {
             await pull()
@@ -136,12 +142,19 @@ final class AppModel: ObservableObject {
     private var sessionScan: (at: Date, found: Bool) = (.distantPast, false)
     private var lastLogged: [String: Date] = [:]
 
-    /// True when a session stopped at a limit since the last switch. Scanned at most once a minute.
+    /// True when a session running on the active login hit a limit in the last 30 minutes. Sessions started
+    /// before the last switch run on the previous login, so their limits say nothing about this one.
+    /// Scanned at most once a minute.
     private func sessionReportsLimit() -> Bool {
         if Date().timeIntervalSince(sessionScan.at) < 60 { return sessionScan.found }
-        let since = max(lastSwitchAt, Date().addingTimeInterval(-30 * 60))
-        sessionScan = (Date(), !SessionResume.stoppedAtLimit(since: since, live: []).isEmpty)
-        return sessionScan.found
+        let recent = Date().addingTimeInterval(-30 * 60)
+        let found = SessionResume.liveSessions().contains { s in
+            guard let start = s.startedAt, start > lastSwitchAt,
+                  let at = SessionResume.limitStopped(sessionId: s.sessionId)?.at else { return false }
+            return at > start && at > recent
+        }
+        sessionScan = (Date(), found)
+        return found
     }
 
     /// Diagnostics line, at most once per 10 minutes per message.
@@ -264,10 +277,10 @@ final class AppModel: ObservableObject {
     /// one with room) when automatic switching is on; otherwise notifies once per limit hit.
     private func checkLimit() {
         guard let a = active else { return }
-        trackSessions(a)
         // A session that got "You've hit your … limit" is proof even when the usage numbers are stale
         // (for example the active login was expired and could not be queried).
         let reported = a.usage?.isLimited != true && sessionReportsLimit()
+        trackSessions(a, reported: reported)
         if a.usage?.isLimited != true, !reported { notifiedLimit.remove(a.id) }
         if reported { logOnce("\(a.title): a session reports the limit while usage shows \(a.usage.map { "\(Int($0.pressure))%" } ?? "unknown")") }
         Task {
@@ -279,7 +292,7 @@ final class AppModel: ObservableObject {
                 if activeID == target.id {
                     let why = a.usage?.isLimited == true || reported ? "\(a.title) hit its limit" : "\(target.title) is your main account and has usage again"
                     message = "\(why); switched to \(target.title)."
-                    if notifyAtLimit { Notifier.switched(from: a, to: target, reason: why, sessionsContinue: keepsSessionsGoing) }
+                    if notifyAtLimit { Notifier.switched(from: a, to: target, reason: why, sessionsContinue: resumeAtReset) }
                     return
                 }
             }
@@ -292,30 +305,76 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Notes when the active account first hits a limit. Once it has room again, reopens the sessions
-    /// that the limit stopped (not ones closed on purpose, not ones still running). Survives an app
-    /// restart (the time is kept in UserDefaults).
-    private func trackSessions(_ a: AccountRecord) {
-        guard resumeAtReset, let limited = a.usage?.isLimited else { return }
+    /// Notes when the active account first hits a limit. Once the active account has room again (a switch or
+    /// the reset), continues the sessions the limit stopped. Survives an app restart (kept in UserDefaults).
+    private func trackSessions(_ a: AccountRecord, reported: Bool) {
+        guard resumeAtReset, let usage = a.usage else { return }
         let key = "limitSeenAt"
         let seen = UserDefaults.standard.object(forKey: key) as? Date
-        if limited {
+        if usage.isLimited || reported {
             if seen == nil { UserDefaults.standard.set(Date(), forKey: key) }
         } else if let seen {
             UserDefaults.standard.removeObject(forKey: key)
             // Sessions stop a little before the app notices the limit, hence the margin.
-            let stopped = SessionResume.stoppedAtLimit(since: seen.addingTimeInterval(-20 * 60), live: SessionResume.liveSessionIDs())
-            guard !stopped.isEmpty else { return }
-            message = "Limit reset; reopening \(stopped.count) session\(stopped.count == 1 ? "" : "s")."
-            if notifyAtLimit { Notifier.resumed(reopened: stopped.count) }
-            // One Terminal window each, a moment apart so a big batch does not choke Terminal.
-            Task {
-                for s in stopped {
-                    Self.reopen(s)
-                    try? await Task.sleep(for: .milliseconds(600))
-                }
+            continueStopped(since: seen.addingTimeInterval(-20 * 60), on: a.title)
+        }
+    }
+
+    /// Continues every session a limit stopped since `since`:
+    /// - running in a terminal: restarted on the current login, in place when its shell has the `claude`
+    ///   function (ShellHook), otherwise stopped and reopened in Terminal;
+    /// - running in the background: `claude stop`, then `claude --bg --resume`;
+    /// - closed: reopened in Terminal.
+    /// A running session that Claude Code itself will continue at the reset, on the login it already has,
+    /// is left to do so.
+    private func continueStopped(since: Date, on account: String) {
+        let live = SessionResume.liveSessions()
+        let closed = SessionResume.stoppedAtLimit(since: since, live: Set(live.map(\.sessionId)))
+        let running: [(LiveSession, SessionRef)] = live.compactMap { s in
+            guard s.entrypoint == nil || s.entrypoint == "cli",
+                  let ref = SessionResume.limitStopped(sessionId: s.sessionId), (ref.at ?? .distantPast) >= since,
+                  (s.startedAt ?? .distantPast) < lastSwitchAt || !ref.waits else { return nil }
+            return (s, ref)
+        }
+        let n = running.count + closed.count
+        guard n > 0 else { return }
+        Diag.log("continuing \(n) session(s) on \(account): \(running.count) running, \(closed.count) closed")
+        message = "Continuing \(n) session\(n == 1 ? "" : "s") stopped at the limit on \(account)."
+        if notifyAtLimit { Notifier.resumed(count: n, account: account) }
+        // A moment apart, so a big batch does not choke Terminal or the daemon.
+        Task {
+            for (s, ref) in running {
+                await Self.restart(s, ref)
+                try? await Task.sleep(for: .milliseconds(600))
+            }
+            for ref in closed {
+                Self.reopen(ref)
+                try? await Task.sleep(for: .milliseconds(600))
             }
         }
+    }
+
+    private static func restart(_ s: LiveSession, _ ref: SessionRef) async {
+        if s.kind == "bg" {
+            if let cmd = SessionResume.backgroundCommand(for: ref) { runInShell(cmd) }
+            return
+        }
+        guard let args = SessionResume.resumeArgs(for: ref) else { return }
+        let inPlace = SessionResume.parentPID(s.pid).map { ShellHook.handOver(args: args, shellPID: $0) } ?? false
+        kill(s.pid, SIGTERM)
+        if inPlace { return }
+        for _ in 0..<20 where SessionResume.processExists(s.pid) { try? await Task.sleep(for: .milliseconds(500)) }
+        reopen(ref)
+    }
+
+    /// Runs a command with Claude Code's usual install dirs on PATH (a Finder-launched app has no ~/.zshrc).
+    private static func runInShell(_ command: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/zsh")
+        p.arguments = ["-lc", "export PATH=\"$HOME/.local/bin:$HOME/.claude/local:/opt/homebrew/bin:/usr/local/bin:$PATH\"; " + command]
+        p.standardOutput = FileHandle.nullDevice
+        p.standardError = FileHandle.nullDevice
+        do { try p.run() } catch { Diag.log("could not run claude: \(error.localizedDescription)") }
     }
 
     private static func reopen(_ s: SessionRef) {
@@ -347,16 +406,16 @@ enum Notifier {
         let content = UNMutableNotificationContent()
         content.title = "Switched to \(to.title)"
         content.body = reason + (sessionsContinue
-            ? ". Sessions waiting at the limit carry on within about a minute."
+            ? ". Sessions stopped at the limit continue on it."
             : ". New Claude Code sessions use it; restart open ones.")
         content.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "switched-\(to.id)", content: content, trigger: nil))
     }
 
-    static func resumed(reopened: Int) {
+    static func resumed(count: Int, account: String) {
         let content = UNMutableNotificationContent()
-        content.title = "Claude limit reset"
-        content.body = "Reopening \(reopened) stopped session\(reopened == 1 ? "" : "s") in Terminal."
+        content.title = "Continuing Claude sessions"
+        content.body = "\(count) session\(count == 1 ? "" : "s") stopped at the limit continue on \(account)."
         content.sound = .default
         UNUserNotificationCenter.current().add(UNNotificationRequest(identifier: "resumed", content: content, trigger: nil))
     }
