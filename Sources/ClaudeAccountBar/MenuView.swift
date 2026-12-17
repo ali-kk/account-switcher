@@ -33,7 +33,7 @@ struct MenuView: View {
 
     private var header: some View {
         HStack(spacing: 10) {
-            ClaudeMark(spinning: model.refreshing || model.switchingID != nil)
+            ClaudeMark()
             VStack(alignment: .leading, spacing: 1) {
                 Text("Claude Accounts").font(.system(size: 15, weight: .semibold, design: .serif))
                 Text(subtitle).font(.caption).foregroundStyle(Theme.secondary).contentTransition(.opacity)
@@ -110,10 +110,10 @@ struct MenuView: View {
                     SettingRow(title: "Switch automatically", detail: "Main account first; others when it runs out",
                                isOn: $model.autoSwitch)
                     Divider().overlay(Theme.border)
-                    SettingRow(title: "Keep sessions going", detail: "Running sessions wait at a limit and continue on the new account",
+                    SettingRow(title: "Keep sessions going", detail: "Sessions wait at a limit and continue by themselves at the reset",
                                isOn: Binding(get: { model.keepsSessionsGoing }, set: { model.setKeepsSessionsGoing($0) }))
                     Divider().overlay(Theme.border)
-                    SettingRow(title: "Resume at reset", detail: "Reopen sessions that stopped at a limit when it resets, even with one account",
+                    SettingRow(title: "Continue stopped sessions", detail: "After a switch or a reset, restart sessions the limit stopped and continue them, in their own terminal",
                                isOn: $model.resumeAtReset)
                     Divider().overlay(Theme.border)
                     SettingRow(title: "Notifications", detail: "When an account hits its limit or the app switches",
@@ -428,31 +428,16 @@ struct UsageBar: View {
 
 // MARK: - Small parts
 
-/// Claude-style spark; turns while the app is busy.
+/// Claude-style spark. Static: a repeating animation keeps redrawing the menu's window even while it is
+/// closed (MenuBarExtra keeps it), which cost a full CPU core.
 struct ClaudeMark: View {
-    let spinning: Bool
-    @State private var angle: Double = 0
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-
     var body: some View {
         Image(systemName: "asterisk")
             .font(.system(size: 15, weight: .black))
             .foregroundStyle(.white)
-            .rotationEffect(.degrees(angle))
             .frame(width: 32, height: 32)
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Theme.clay))
-            .onChange(of: spinning) { _, on in spin(on) }
-            .onAppear { spin(spinning) }
             .accessibilityHidden(true)
-    }
-
-    private func spin(_ on: Bool) {
-        guard !reduceMotion else { return }
-        if on {
-            withAnimation(.linear(duration: 1.6).repeatForever(autoreverses: false)) { angle += 360 }
-        } else {
-            withAnimation(.spring) { angle = (angle / 360).rounded() * 360 }
-        }
     }
 }
 
@@ -474,19 +459,12 @@ struct Avatar: View {
 struct Chip: View {
     let text: String
     let onLight: Bool
-    var pulsing = false
-    @State private var pulse = false
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
+    var pulsing = false   // a dot; no repeating animation (see ClaudeMark)
 
     var body: some View {
         HStack(spacing: 5) {
             if pulsing {
                 Circle().fill(onLight ? Color.white : Theme.good).frame(width: 6, height: 6)
-                    .scaleEffect(pulse ? 1.4 : 0.9).opacity(pulse ? 0.6 : 1)
-                    .onAppear {
-                        guard !reduceMotion else { return }
-                        withAnimation(.easeInOut(duration: 1).repeatForever()) { pulse = true }
-                    }
             }
             Text(text).font(.system(size: 9.5, weight: .bold)).kerning(0.6)
         }
@@ -555,14 +533,13 @@ struct IconButton: View {
     var spinning = false
     let action: () -> Void
     @State private var hovering = false
-    @State private var angle: Double = 0
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
 
     var body: some View {
         Button(action: action) {
-            Image(systemName: systemName)
+            Group {
+                if spinning { ProgressView().controlSize(.mini) } else { Image(systemName: systemName) }
+            }
                 .font(.system(size: 12, weight: .semibold))
-                .rotationEffect(.degrees(angle))
                 .frame(width: 28, height: 28)
                 .foregroundStyle(hovering ? Theme.clay : Theme.secondary)
                 .background(Circle().fill(hovering ? Theme.claySoft : Color.clear))
@@ -571,11 +548,6 @@ struct IconButton: View {
         .onHover { hovering = $0 }
         .help(label)
         .accessibilityLabel(label)
-        .onChange(of: spinning) { _, on in
-            guard !reduceMotion else { return }
-            if on { withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) { angle += 360 } }
-            else { withAnimation(.spring) { angle = (angle / 360).rounded() * 360 } }
-        }
         .motion(.easeOut(duration: 0.15), value: hovering)
     }
 }
@@ -646,47 +618,19 @@ struct CompactLabel: LabelStyle {
     }
 }
 
-// MARK: - Skeletons (shimmer in the shape of what is coming)
+// MARK: - Skeletons (static placeholders in the shape of what is coming; no repeating shimmer, see ClaudeMark)
 
 struct SkeletonCard: View {
     let height: CGFloat
     var body: some View {
-        RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card).frame(height: height).shimmer()
+        RoundedRectangle(cornerRadius: 14, style: .continuous).fill(Theme.card).frame(height: height)
     }
 }
 
 struct SkeletonBar: View {
-    var body: some View { Capsule().fill(Theme.track).frame(height: 6).shimmer() }
+    var body: some View { Capsule().fill(Theme.track).frame(height: 6) }
 }
 
 struct SkeletonRing: View {
-    var body: some View { Circle().stroke(.white.opacity(0.25), lineWidth: 6).frame(width: 48, height: 48).shimmer() }
-}
-
-private struct Shimmer: ViewModifier {
-    @Environment(\.accessibilityReduceMotion) private var reduceMotion
-    @State private var phase: CGFloat = -1
-
-    func body(content: Content) -> some View {
-        content
-            .overlay {
-                if !reduceMotion {
-                    GeometryReader { g in
-                        LinearGradient(colors: [.clear, .white.opacity(0.35), .clear], startPoint: .leading, endPoint: .trailing)
-                            .frame(width: g.size.width * 0.5)
-                            .offset(x: phase * g.size.width * 1.5)
-                    }
-                    .mask(content)
-                    .allowsHitTesting(false)
-                }
-            }
-            .onAppear {
-                guard !reduceMotion else { return }
-                withAnimation(.linear(duration: 1.3).repeatForever(autoreverses: false)) { phase = 1 }
-            }
-    }
-}
-
-extension View {
-    func shimmer() -> some View { modifier(Shimmer()) }
+    var body: some View { Circle().stroke(.white.opacity(0.25), lineWidth: 6).frame(width: 48, height: 48) }
 }
